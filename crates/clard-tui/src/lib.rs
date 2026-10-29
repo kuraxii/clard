@@ -20,6 +20,8 @@
 
 pub mod app;
 mod canvas;
+#[cfg(test)]
+mod canvas_render_tests;
 pub mod commands;
 pub mod error;
 pub mod event;
