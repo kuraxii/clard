@@ -304,6 +304,77 @@ mod tests {
     }
 
     #[test]
+    fn generate_merges_profile_nameserver_policy_with_page_entries() {
+        // 订阅商私有解析器（节点域名公网无 A 记录）不能被页签条目整体顶掉（§8.1）
+        let profile = "dns:\n  nameserver-policy:\n    +.v51124-5.qpon: tcp://dns.example:8080\nproxies: []\n";
+        let mut options = opts();
+        options.dns = DnsOptions {
+            nameserver_policy: vec!["+.corp=10.10.0.2".into()],
+            ..DnsOptions::default()
+        };
+        let out = generate(profile, None, &options).unwrap();
+        let m = as_mapping(&out);
+        let dns_block = get(&m, "dns").unwrap().as_mapping().unwrap();
+        let policy = get(dns_block, "nameserver-policy").unwrap().as_mapping().unwrap();
+        assert_eq!(
+            policy.get(Value::String("+.v51124-5.qpon".into())),
+            Some(&Value::String("tcp://dns.example:8080".into())),
+            "profile 自带条目保留"
+        );
+        assert_eq!(
+            policy.get(Value::String("+.corp".into())),
+            Some(&Value::String("10.10.0.2".into())),
+            "页签条目新增"
+        );
+    }
+
+    #[test]
+    fn generate_page_policy_overrides_profile_same_key() {
+        let profile = "dns:\n  nameserver-policy:\n    +.corp: 1.1.1.1\nproxies: []\n";
+        let mut options = opts();
+        options.dns = DnsOptions {
+            nameserver_policy: vec!["+.corp=10.10.0.2".into()],
+            ..DnsOptions::default()
+        };
+        let out = generate(profile, None, &options).unwrap();
+        let m = as_mapping(&out);
+        let dns_block = get(&m, "dns").unwrap().as_mapping().unwrap();
+        let policy = get(dns_block, "nameserver-policy").unwrap().as_mapping().unwrap();
+        assert_eq!(
+            policy.get(Value::String("+.corp".into())),
+            Some(&Value::String("10.10.0.2".into())),
+            "同名键以页签为准"
+        );
+    }
+
+    #[test]
+    fn generate_keeps_profile_nameserver_when_page_empty() {
+        // profile 自带的上游优先保留，clard 默认仅在两者都缺时补齐
+        let profile = "dns:\n  nameserver: [tls://9.9.9.9]\n  default-nameserver: [9.9.9.9]\nproxies: []\n";
+        let out = generate(profile, None, &opts()).unwrap();
+        let m = as_mapping(&out);
+        let dns = get(&m, "dns").unwrap().as_mapping().unwrap();
+        let ns = get(dns, "nameserver").unwrap().as_sequence().unwrap();
+        assert_eq!(ns[0].as_str(), Some("tls://9.9.9.9"), "profile nameserver 不被顶掉");
+        assert_eq!(ns.len(), 1);
+        let dn = get(dns, "default-nameserver").unwrap().as_sequence().unwrap();
+        assert_eq!(dn[0].as_str(), Some("9.9.9.9"));
+    }
+
+    #[test]
+    fn generate_fills_missing_nameserver_from_profile_partial() {
+        // profile 只给了 default-nameserver，nameserver 缺失 → 只补 nameserver
+        let profile = "dns:\n  default-nameserver: [9.9.9.9]\nproxies: []\n";
+        let out = generate(profile, None, &opts()).unwrap();
+        let m = as_mapping(&out);
+        let dns = get(&m, "dns").unwrap().as_mapping().unwrap();
+        let dn = get(dns, "default-nameserver").unwrap().as_sequence().unwrap();
+        assert_eq!(dn[0].as_str(), Some("9.9.9.9"));
+        let ns = get(dns, "nameserver").unwrap().as_sequence().unwrap();
+        assert_eq!(ns[0].as_str(), Some("tls://223.5.5.5"));
+    }
+
+    #[test]
     fn generate_user_nameserver_overrides_default() {
         let mut options = opts();
         let mut dns = DnsOptions::default();

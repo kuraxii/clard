@@ -5,7 +5,9 @@
 //!   `external-controller-unix`（§8 注入清单）；
 //! - TUN 开：`tun` 整块（device/stack/auto-route/dns-hijack/iproute2-table-index/
 //!   iproute2-rule-index/strict-route/auto-redirect/route-exclude-address）+ `dns` 强制
-//!   fake-ip（§6.3，避免 DNS 泄漏）+ DNS 页签字段覆盖（R7.2.1，空值回退 clard 默认）；
+//!   fake-ip（§6.3，避免 DNS 泄漏）+ DNS 页签字段（R7.2.1）；`nameserver-policy` 与 profile
+//!   条目合并（同名键页签优先），`nameserver`/`default-nameserver` 在页签为空时保留 profile
+//!   自带值，两者都缺才回退 clard 默认；
 //! - TUN 关：仅注入 `tun.enable: false`（防止用户配置私自开启 TUN）；DNS 页签字段
 //!   仅在 TUN 开时生效，TUN 关时不注入 dns 块（profile 自带 dns 原样保留）。
 
@@ -76,13 +78,13 @@ pub struct DnsOptions {
     pub use_hosts: bool,
     /// 额外读取系统 /etc/hosts（默认 true）
     pub use_system_hosts: bool,
-    /// nameserver-policy 条目（`domain=dns1,dns2`）
+    /// nameserver-policy 条目（`domain=dns1,dns2`），与 profile 自带条目合并、同名键覆盖
     pub nameserver_policy: Vec<String>,
     /// hosts 静态映射条目（`domain=ip`）
     pub hosts: Vec<String>,
-    /// 全局上游；空 = clard 默认 `DEFAULT_NAMESERVER`
+    /// 全局上游；空 = 保留 profile 自带值，profile 也缺则用 clard 默认 `DEFAULT_NAMESERVER`
     pub nameserver: Vec<String>,
-    /// 纯 IP 上游；空 = clard 默认 `DEFAULT_DNS_NAMESERVER`
+    /// 纯 IP 上游；空 = 保留 profile 自带值，profile 也缺则用 clard 默认 `DEFAULT_DNS_NAMESERVER`
     pub default_nameserver: Vec<String>,
 }
 
@@ -221,14 +223,14 @@ fn existing_dns(doc: &Mapping) -> Mapping {
 }
 
 /// 把 DNS 页签字段合并进 dns 块。`force_defaults`：TUN 开时 nameserver/
-/// default-nameserver 空值回退 clard 默认（劫持 53 后必须有上游）。
+/// default-nameserver 在页签与 profile 都缺失时回退 clard 默认（劫持 53 后必须有上游）。
 fn apply_dns_overlay(dns: &mut Mapping, d: &DnsOptions, force_defaults: bool) {
     if !d.default_nameserver.is_empty() {
         dns.insert(
             Value::String("default-nameserver".into()),
             Value::Sequence(strings(&d.default_nameserver)),
         );
-    } else if force_defaults {
+    } else if force_defaults && !has_entries(dns, "default-nameserver") {
         dns.insert(
             Value::String("default-nameserver".into()),
             Value::Sequence(strings(&strings_of(DEFAULT_DNS_NAMESERVER))),
@@ -239,7 +241,7 @@ fn apply_dns_overlay(dns: &mut Mapping, d: &DnsOptions, force_defaults: bool) {
             Value::String("nameserver".into()),
             Value::Sequence(strings(&d.nameserver)),
         );
-    } else if force_defaults {
+    } else if force_defaults && !has_entries(dns, "nameserver") {
         dns.insert(
             Value::String("nameserver".into()),
             Value::Sequence(strings(&strings_of(DEFAULT_NAMESERVER))),
@@ -264,11 +266,26 @@ fn apply_dns_overlay(dns: &mut Mapping, d: &DnsOptions, force_defaults: bool) {
         dns.insert(Value::String("use-system-hosts".into()), Value::Bool(false));
     }
     if !d.nameserver_policy.is_empty() {
-        dns.insert(
-            Value::String("nameserver-policy".into()),
-            Value::Mapping(policy_mapping(&d.nameserver_policy)),
-        );
+        // 订阅商常用 nameserver-policy 指到私有解析器来解节点服务器域名，
+        // 整段替换会丢掉这些条目 → 节点域名解析失败；此处改为合并，
+        // 同名键以设置页为准（§8.1）。
+        let mut policy = dns
+            .get(Value::String("nameserver-policy".into()))
+            .and_then(Value::as_mapping)
+            .cloned()
+            .unwrap_or_default();
+        for (k, v) in policy_mapping(&d.nameserver_policy) {
+            policy.insert(k, v);
+        }
+        dns.insert(Value::String("nameserver-policy".into()), Value::Mapping(policy));
     }
+}
+
+/// dns 块里已有可用的序列项（profile 自带的上游解析器）。
+fn has_entries(dns: &Mapping, key: &str) -> bool {
+    dns.get(Value::String(key.into()))
+        .and_then(Value::as_sequence)
+        .is_some_and(|s| !s.is_empty())
 }
 
 /// 顶层 hosts 注入：与 profile 自带 hosts 合并，clard 条目覆盖同名（`domain=ip`）。
